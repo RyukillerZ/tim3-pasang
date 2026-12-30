@@ -23,10 +23,10 @@
 # B8 D1: fail AWAM dijana oleh tools/tim3-terbit <commit> (repo, cawangan, commit 40 aksara diisi dalam MULA_* di
 #   bawah) supaya arahan menjadi:  curl -fsSL <url> | bash   (tanpa argumen, sebagai root). Argumen tetap
 #   mengatasi nilai terbenam. Salinan dalam repo: MULA_* kosong (argumen --repo/--cawangan wajib seperti dahulu).
-# B8 D3: tim3-pasang dijalankan dalam sesi tmux `tim3-pasang` (SSH putus = kerja diteruskan; sambung semula:
-#   tmux attach -t tim3-pasang). Sudah dalam tmux ($TMUX) = tiada sesi bersarang. TIM3_MULA_TMUX=0 = tanpa tmux.
-# B8 D4: larian semula arahan sama: sesi tmux masih hidup -> disambung (bukan pemasang kedua); pemasangan sedia
-#   ada -> tim3-pasang menawarkan Sambung / Semak (TIM3_MULA=1), bukan bermula dari kosong.
+# B10 T1/T2: TIADA tmux (`curl | bash` memberi stdin paip dan tmux menolak /dev/tty). Soalan dibaca dari /dev/tty.
+#   SSH terputus: ulang arahan yang sama. Kunci /run/tim3-pasang.lock (sama dengan tim3-pasang) memastikan
+#   /opt/tim3-src tidak disentuh selagi larian lama masih berjalan; apt/dpkg terganggu dibaiki sendiri.
+# B8 D4: pemasangan sedia ada -> tim3-pasang menawarkan Sambung / Semak (TIM3_MULA=1), bukan bermula dari kosong.
 # ============================================================
 # Seluruh skrip dalam main(), dipanggil pada baris terakhir: bash menghurai keseluruhan fail dahulu, jadi `curl | bash`
 # tidak boleh dipotong separuh jalan, dan arahan anak tidak boleh "memakan" baki skrip dari stdin.
@@ -37,16 +37,17 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # @terbit: diisi oleh tools/tim3-terbit dalam fail awam SAHAJA (jangan isi dalam repo)
 MULA_REPO="RyukillerZ/tim3-vpn"
 MULA_CAWANGAN="l11-utama"
-MULA_COMMIT="2069216a1eb09a5da2d3571c0cf89b1919d9646d"
+MULA_COMMIT="0942c50fa66495626abdf58f9b12e28e9dc4db6c"
 
 SRC=/opt/tim3-src
 KUNCI=/root/.ssh/tim3_deploy
 KH=/root/.ssh/tim3_github_known_hosts
 OS_RELEASE=/etc/os-release
+AKAR=""                    # ujian sahaja: awalan laluan sistem (kunci larian, dpkg)
 # Ujian (tests/test_l11_b8.py): arahan palsu di hadapan PATH + laluan dalam folder ujian; tiada root diperlukan.
 if [[ "${TIM3_MULA_UJI:-0}" == 1 ]]; then
   PATH="$TIM3_MULA_UJI_BIN:$PATH"; SRC="$TIM3_MULA_UJI_AKAR/opt/tim3-src"; KUNCI="$TIM3_MULA_UJI_AKAR/root/.ssh/tim3_deploy"
-  KH="$TIM3_MULA_UJI_AKAR/root/.ssh/tim3_github_known_hosts"; OS_RELEASE="$TIM3_MULA_UJI_AKAR/etc/os-release"
+  KH="$TIM3_MULA_UJI_AKAR/root/.ssh/tim3_github_known_hosts"; OS_RELEASE="$TIM3_MULA_UJI_AKAR/etc/os-release"; AKAR="$TIM3_MULA_UJI_AKAR"
 fi
 # Kunci hos github.com (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
 # SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
@@ -55,20 +56,31 @@ ASK=""
 
 die() { echo "tim3-mula: RALAT: $*" >&2; exit 1; }
 # Paparan gaya tim3-pasang (B8 C/D2): 60 lajur, tanpa warna, ASCII jika locale bukan UTF-8
-UI_GARIS="" UI_OK="OK"
+UI_GARIS="" UI_OK="OK" UI_X="X"
 ui_sedia() {
   local cm; cm="$(locale charmap 2>/dev/null || true)"
-  if [[ "$cm" == UTF-8 ]]; then UI_GARIS="$(printf '─%.0s' {1..60})"; UI_OK="✓"; else UI_GARIS="$(printf -- '-%.0s' {1..60})"; fi
+  if [[ "$cm" == UTF-8 ]]; then UI_GARIS="$(printf '─%.0s' {1..60})"; UI_OK="✓" UI_X="✗"; else UI_GARIS="$(printf -- '-%.0s' {1..60})"; fi
 }
 ui_skrin() { printf '\n%s\n%s\n%s\n\n' "$UI_GARIS" "$1" "$UI_GARIS" >&2; }
 ui_teks() { printf '%s\n' "$*" | fold -s -w 60 | sed 's/ *$//' >&2; }
 bantuan() { sed -n '2,24p' "${BASH_SOURCE[0]}" 2>/dev/null || echo "lihat docs/shin-s1.md §3"; }
 tty_baca() {   # tty_baca <pemboleh> <prompt> [s=senyap]
   local __v=""
-  [[ -r /dev/tty ]] || die "tiada terminal (/dev/tty) untuk soalan: jalankan dalam sesi SSH interaktif"
+  { : </dev/tty; } 2>/dev/null || die "tiada terminal (/dev/tty) untuk soalan: jalankan dalam sesi SSH interaktif"
   if [[ "${3:-}" == s ]]; then read -r -s -p "$2" __v </dev/tty || die "input tamat"; echo >&2
   else read -r -p "$2" __v </dev/tty || die "input tamat"; fi
-  printf -v "$1" '%s' "$__v"
+  printf -v "$1" '%s' "$(tty_bersih "$__v")"
+}
+# B10 T3: terminal yang menghantar ^H untuk Backspace (MobaXterm): kernel hanya mengenal satu aksara padam, jadi ^H / ^?
+# dan anak panah masuk ke dalam jawapan. Terapkan padam, buang jujukan ESC dan aksara kawalan.
+tty_bersih() {
+  local s="$1" o="" c; local re=$'^\e[[O][0-9;]*[A-Za-z~]'
+  while [[ -n "$s" ]]; do
+    if [[ "$s" =~ $re ]]; then s="${s:${#BASH_REMATCH[0]}}"; continue; fi
+    c="${s:0:1}"; s="${s:1}"
+    case "$c" in $'\b'|$'\x7f') o="${o%?}" ;; [[:cntrl:]]) ;; *) o+="$c" ;; esac
+  done
+  printf '%s' "$o"
 }
 askpass_bersih() {
   unset TIM3_MULA_TOKEN GIT_ASKPASS
@@ -93,21 +105,53 @@ skrin_deploy_key() {
   printf '\n%s\n\n' "$(cat "$KUNCI.pub")" >&2
   ui_teks "Cap jari: $fp"
 }
-# B8 D3: jalankan tim3-pasang dalam tmux (kecuali sudah dalam tmux / TIM3_MULA_TMUX=0 / tiada tmux / tiada terminal)
+# B10 T2: kunci larian (fail yang sama dengan tim3-pasang) SEBELUM apt dan /opt/tim3-src disentuh. Fail menyimpan PID.
+KUNCI_HAD=180 APT_HAD=300
+if [[ "${TIM3_MULA_UJI:-0}" == 1 ]]; then KUNCI_HAD="${TIM3_MULA_UJI_HAD:-180}"; APT_HAD="${TIM3_MULA_UJI_HAD:-300}"; fi
+kunci_larian() {
+  local f="$AKAR/run/tim3-pasang.lock" p="" n=""
+  mkdir -p "$AKAR/run"; exec 9>>"$f"
+  if ! flock -n 9; then
+    p="$(head -n1 "$f" 2>/dev/null || true)"; [[ "$p" =~ ^[0-9]+$ && -d "/proc/$p" ]] || p=""
+    n="${p:+ (PID $p)}"
+    ui_teks "Pemasang terdahulu masih berjalan$n. Jika SSH terputus tadi, ia sedang menghabiskan langkah terakhir. Menunggu sehingga $KUNCI_HAD saat..."
+    if ! flock -w "$KUNCI_HAD" 9; then
+      ui_teks "$UI_X Pemasang lain masih berjalan$n; tiada apa diubah. Jika ia sedang memasang, tunggu kemudian ulang arahan yang sama. Jika sesi lama itu tersekat pada soalan, hentikannya dengan: kill ${p:-<PID>}"
+      exit 1
+    fi
+    ui_teks "$UI_OK Pemasang terdahulu sudah tamat; diteruskan."
+  fi
+  printf '%s\n' "$$" >"$f"
+}
+apt_pemegang() {   # PID pemegang kunci apt/dpkg (fcntl, /proc/locks); kosong = bebas
+  local f i
+  for f in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock; do
+    [[ -e "$AKAR$f" ]] || continue
+    i="$(stat -c %i "$AKAR$f")"
+    awk -v i="$i" '$2 != "->" && $4 == "WRITE" { n = split($6, a, ":"); if (a[n] == i) { print $5; exit } }' /proc/locks 2>/dev/null || true
+  done | head -n1
+}
+apt_sedia() {      # tunggu kunci apt, baiki dpkg yang terputus di tengah (larian lama)
+  local h t0=$SECONDS f rosak=0
+  h="$(apt_pemegang)"
+  [[ -z "$h" ]] || ui_teks "apt/dpkg sedang digunakan proses lain (PID $h $(cat "/proc/$h/comm" 2>/dev/null || true)). Menunggu sehingga $APT_HAD saat..."
+  while [[ -n "$h" ]]; do
+    (( SECONDS - t0 < APT_HAD )) || die "apt/dpkg masih digunakan (PID $h) selepas $APT_HAD saat. Tunggu ia selesai, kemudian ulang arahan yang sama"
+    sleep 1; h="$(apt_pemegang)"
+  done
+  for f in "$AKAR"/var/lib/dpkg/updates/[0-9]*; do [[ -e "$f" ]] && rosak=1; done
+  [[ -n "$(dpkg --audit 2>/dev/null || true)" ]] && rosak=1
+  (( rosak )) || return 0
+  ui_teks "Pemasangan pakej terdahulu terganggu; dibaiki (dpkg --configure -a)..."
+  DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a >/dev/null </dev/null \
+    || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --fix-broken --no-install-recommends </dev/null \
+    || die "dpkg tidak dapat dibaiki. Jalankan: dpkg --configure -a, baca ralatnya, kemudian ulang arahan yang sama"
+}
+# tim3-pasang membaca soalan dari /dev/tty sendiri; stdin (paip curl) ditutup
 jalan_pasang() {
   export TIM3_MULA=1
-  if [[ -z "${TMUX:-}" && "${TIM3_MULA_TMUX:-1}" != 0 && -r /dev/tty ]] && command -v tmux >/dev/null; then
-    local c
-    printf -v c '%q ' env TIM3_MULA=1 "$SRC/tools/tim3-pasang" pasang "${PASANG[@]}"
-    c+="; echo; read -r -p 'Selesai. Tekan Enter untuk menutup sesi tmux... ' _ </dev/tty"
-    ui_skrin "Pemasangan dalam tmux"
-    ui_teks "Pemasangan berjalan dalam sesi tmux 'tim3-pasang'. Jika SSH terputus, kerja DITERUSKAN."
-    ui_teks "Sambung semula: log masuk SSH sebagai root, kemudian taip:"
-    ui_teks "  tmux attach -t tim3-pasang"
-    ui_teks "(atau ulang arahan curl yang sama)"
-    sleep "${TIM3_MULA_JEDA:-3}"
-    exec tmux new-session -A -s tim3-pasang "$c" </dev/tty
-  fi
+  printf '\n' >&2
+  ui_teks "Pemasangan bermula. Jika SSH terputus, jalankan semula arahan yang sama: peringkat yang siap dilangkau."
   exec "$SRC/tools/tim3-pasang" pasang "${PASANG[@]}" </dev/null
 }
 
@@ -136,13 +180,11 @@ main() {
   . "$OS_RELEASE"
   [[ "$ID" == debian && ( "$VERSION_ID" == 12 || "$VERSION_ID" == 13 ) ]] || die "perlu Debian 12 atau 13 (dikesan $ID $VERSION_ID)"
 
-  # B8 D4: sesi tim3-pasang masih berjalan (SSH terputus tadi) -> sambung semula SAHAJA; /opt/tim3-src TIDAK disentuh
-  if [[ -z "${TMUX:-}" && "${TIM3_MULA_TMUX:-1}" != 0 ]] && command -v tmux >/dev/null && tmux has-session -t tim3-pasang 2>/dev/null; then
-    ui_teks "Sesi pemasangan tim3-pasang SUDAH berjalan: menyambung semula (tiada pemasang kedua dimulakan)."
-    exec tmux attach -t tim3-pasang </dev/tty
-  fi
+  kunci_larian
+  apt_sedia
   DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git openssh-client ca-certificates xz-utils tmux </dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git openssh-client ca-certificates xz-utils \
+    -o DPkg::Lock::Timeout=$APT_HAD </dev/null
 
   install -d -m 700 "$(dirname "$KUNCI")"
   printf '%s\n' "$GITHUB_ED25519" >"$KH"; chmod 644 "$KH"
